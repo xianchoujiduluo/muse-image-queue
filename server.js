@@ -8,6 +8,12 @@
  *   - 图片不经过本服务：worker 直接写到 DATA_DIR，队列只保存相对路径
  *   - 状态变更全部追加到 JSONL，用于事后排查（内存没有历史）
  *
+ * 改图（job_type = 'edit'）：
+ *   - 原图由客户端直传对象存储，队列只存 source_image_url，永不搬运图片
+ *   - 连续改图用 parent_job_id 串成显式父子链，父任务永不被修改
+ *   - 父任务摘要（parent 字段）内联在载荷里，worker 无需回头查询
+ *   - 底图来源解析与冲突判定属于 worker 侧权威校验，队列只负责存字段
+ *
  * 环境变量：
  *   PORT            监听端口，默认 8787
  *   HOST            监听地址，默认 127.0.0.1
@@ -18,6 +24,9 @@
  *   LEASE_MS        任务租约，默认 900000（15 分钟），超时自动回收
  *   MAX_WAIT_MS     长轮询上限，默认 60000（60 秒）
  *   DEFAULT_ATTEMPTS 默认最大尝试次数，默认 3
+ *   FILES_REQUIRE_TOKEN 读取 /files/ 是否需要 token，默认 true（设为 false 则图片公开可读）
+ *   PUBLIC_BASE_URL 上传后返回的绝对地址前缀，默认空（则用请求 Host 拼）
+ *   UPLOAD_MAX_BYTES 上传体积上限（字节），默认 20971520（20 MB）
  */
 
 import http from 'node:http';
@@ -38,6 +47,11 @@ const CFG = {
   leaseMs: Number(process.env.LEASE_MS || 15 * 60 * 1000),
   maxWaitMs: Number(process.env.MAX_WAIT_MS || 60_000),
   defaultAttempts: Number(process.env.DEFAULT_ATTEMPTS || 3),
+  // 图片读访问是否需 token：默认 true，设成 'false' 才开放（改图底图需要 worker 免登录读取时才关）
+  filesRequireToken: process.env.FILES_REQUIRE_TOKEN !== 'false',
+  // 上传返回的绝对地址前缀；未配置时用请求头 Host 拼（隧道场景下即调用方自己能访问的地址）
+  publicBaseUrl: (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, ''),
+  uploadMaxBytes: Number(process.env.UPLOAD_MAX_BYTES || 20 * 1024 * 1024),
   idemTtlMs: 24 * 60 * 60 * 1000,
   backoffMs: [30_000, 120_000, 300_000], // 第 1/2/3 次失败后的等待
 };
@@ -50,6 +64,16 @@ if (!CFG.token) {
 fs.mkdirSync(CFG.dataDir, { recursive: true });
 fs.mkdirSync(CFG.logDir, { recursive: true });
 const EVENT_LOG = path.join(CFG.logDir, 'events.jsonl');
+
+/** OpenAPI 规格：启动时读一次进内存，缺失只告警不阻止服务启动（不能因为一份文档把队列干停） */
+const OPENAPI = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(new URL('./openapi.json', import.meta.url), 'utf8'));
+  } catch (e) {
+    console.error(`[warn] openapi.json 未加载，GET /openapi.json 不可用：${e.message}`);
+    return null;
+  }
+})();
 
 // ---------------------------------------------------------------- 内存状态
 
@@ -126,15 +150,68 @@ function authOk(req) {
   return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(CFG.token));
 }
 
+/** 裸二进制请求体读取，超过 limit 立即停止累积并报 413 */
+async function readBinaryBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let failed = false;
+    req.on('data', (c) => {
+      if (failed) return; // 超额后只丢弃，不再占用内存
+      size += c.length;
+      if (size > limit) {
+        failed = true;
+        reject(Object.assign(new Error(`上传体积超过上限 ${limit} 字节`), {
+          status: 413, code: 'payload_too_large',
+        }));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => { if (!failed) resolve(Buffer.concat(chunks)); });
+    req.on('error', (e) => { if (!failed) reject(e); });
+  });
+}
+
+/** 上传后返回给调用方的绝对地址：PUBLIC_BASE_URL 优先，否则用请求 Host 拼 */
+function absoluteUrl(req, relativePath) {
+  if (CFG.publicBaseUrl) return CFG.publicBaseUrl + relativePath;
+  const host = req.headers.host;
+  if (!host) return relativePath;
+  const proto = req.headers['x-forwarded-proto'] || 'http';
+  return `${proto}://${host}${relativePath}`;
+}
+
 // ---------------------------------------------------------------- 任务核心
+
+/** 结果路径 -> 对外可访问的 /files/ 地址；队列里只存路径，不存 URL */
+const fileUrl = (resultPath) =>
+  resultPath ? `/files/${encodeURIComponent(path.basename(resultPath))}` : null;
+
+/**
+ * 父任务摘要：把父任务的 id / 状态 / 结果地址内联给 worker。
+ * 父任务已被 GC 或不存在时返回 null，worker 依据 parent_job_id 判 PARENT_NOT_FOUND。
+ */
+function parentSummary(parentId) {
+  const p = jobs.get(parentId);
+  if (!p) return null;
+  return { job_id: p.id, status: p.status, result_url: fileUrl(p.result_path) };
+}
 
 function publicView(job) {
   return {
+    job_id: job.id,
     id: job.id,
+    job_type: job.job_type,
     status: job.status,
-    prompt: job.prompt,
+    prompt: job.prompt ?? null,
+    edit_prompt: job.edit_prompt ?? null,
+    source_image_url: job.source_image_url ?? null,
+    ref_image_url: job.ref_image_url ?? null, // v1 历史别名，新任务不应再写
+    parent_job_id: job.parent_job_id ?? null,
+    parent: job.parent_job_id ? parentSummary(job.parent_job_id) : null,
+    preserve: job.preserve ?? null,
     negative_prompt: job.negative_prompt ?? null,
-    ref_image_url: job.ref_image_url ?? null,
     width: job.width ?? null,
     height: job.height ?? null,
     params: job.params ?? {},
@@ -142,7 +219,7 @@ function publicView(job) {
     max_attempts: job.max_attempts,
     priority: job.priority,
     result_path: job.result_path ?? null,
-    result_url: job.result_path ? `/files/${encodeURIComponent(path.basename(job.result_path))}` : null,
+    result_url: fileUrl(job.result_path),
     error_code: job.error_code ?? null,
     error_message: job.error_message ?? null,
     worker_id: job.worker_id ?? null,
@@ -194,9 +271,14 @@ function createJob(input) {
   const job = {
     id: newId(),
     status: 'queued',
-    prompt: input.prompt,
-    negative_prompt: input.negative_prompt ?? null,
+    job_type: input.job_type ?? 'generate',
+    prompt: input.prompt ?? null,
+    edit_prompt: input.edit_prompt ?? null,
+    source_image_url: input.source_image_url ?? null,
     ref_image_url: input.ref_image_url ?? null,
+    parent_job_id: input.parent_job_id ?? null,
+    preserve: input.preserve ?? null,
+    negative_prompt: input.negative_prompt ?? null,
     width: input.width ?? null,
     height: input.height ?? null,
     params: input.params ?? {},
@@ -216,7 +298,10 @@ function createJob(input) {
   };
   jobs.set(job.id, job);
   queue.push(job.id);
-  logEvent('job.created', { id: job.id, priority: job.priority, prompt_len: job.prompt.length });
+  logEvent('job.created', {
+    id: job.id, job_type: job.job_type, priority: job.priority,
+    prompt_len: (job.prompt || job.edit_prompt || '').length,
+  });
   wakeWorkers();
   return job;
 }
@@ -354,6 +439,85 @@ function waitForWork(waitMs) {
   });
 }
 
+// ---------------------------------------------------------------- 任务字段校验
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const str = (v) => (typeof v === 'string' ? v.trim() : '');
+
+/**
+ * 只校验「字段形态」：类型枚举、必填、互斥、UUID 格式。
+ * 不校验底图可达性、父任务是否存在与是否 done、source 与父结果是否一致——
+ * 那些是 worker 领取后的权威校验（底图来源解析），队列一旦插手就变成第二个业务组件。
+ *
+ * 返回 { task } 或 { error: [code, message] }。
+ */
+function normalizeTask(body) {
+  const jobType = body.job_type === undefined ? 'generate' : str(body.job_type);
+  if (jobType !== 'generate' && jobType !== 'edit') {
+    return { error: ['bad_job_type', 'job_type 只能是 generate 或 edit'] };
+  }
+
+  const prompt = str(body.prompt);
+  const editPrompt = str(body.edit_prompt);
+  const parentJobId = str(body.parent_job_id) || null;
+
+  if (jobType === 'generate') {
+    if (!prompt) return { error: ['bad_prompt', 'generate 任务 prompt 不能为空'] };
+    if (editPrompt) return { error: ['invalid_task', 'generate 任务不能带 edit_prompt'] };
+    if (parentJobId) return { error: ['invalid_task', 'generate 任务不能带 parent_job_id'] };
+  } else if (!editPrompt) {
+    // edit 的 prompt 可空：填了只作整体风格补充，不替代 edit_prompt
+    return { error: ['bad_edit_prompt', 'edit 任务 edit_prompt 不能为空'] };
+  }
+
+  if (prompt.length > 4000) return { error: ['bad_prompt', 'prompt 超过 4000 字符'] };
+  if (editPrompt.length > 4000) return { error: ['bad_edit_prompt', 'edit_prompt 超过 4000 字符'] };
+  if (parentJobId && !UUID_RE.test(parentJobId)) {
+    return { error: ['invalid_task', 'parent_job_id 必须是 UUID'] };
+  }
+
+  return {
+    task: {
+      job_type: jobType,
+      prompt: prompt || null,
+      edit_prompt: editPrompt || null,
+      source_image_url: str(body.source_image_url) || null,
+      ref_image_url: str(body.ref_image_url) || null,
+      parent_job_id: parentJobId,
+      preserve: str(body.preserve) || null,
+      negative_prompt: str(body.negative_prompt) || null,
+      width: Number.isFinite(body.width) ? body.width : null,
+      height: Number.isFinite(body.height) ? body.height : null,
+      params: body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+        ? body.params : {},
+      priority: body.priority,
+      max_attempts: body.max_attempts,
+    },
+  };
+}
+
+// ---------------------------------------------------------------- 上传（替代对象存储）
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * 按魔数识别图片类型，只认 PNG / JPEG / WebP。
+ * 不看 Content-Type：客户端声明的 MIME 不可信，也不做解码（不验证图片是否完整）。
+ */
+function detectImage(buf) {
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_MAGIC)) {
+    return { ext: '.png', mime: 'image/png' };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: '.jpg', mime: 'image/jpeg' };
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF'
+    && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { ext: '.webp', mime: 'image/webp' };
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- 静态文件
 
 const MIME = {
@@ -395,13 +559,57 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 图片静态访问：文件名本身是 UUID，不可枚举；仍要求 token
+    // 接口规格不鉴权：第三方 agent 在拿到 token 之前就要能读到
+    // 两个路径等价，`/.well-known/openapi.json` 是给自动发现工具用的
+    if ((pathname === '/openapi.json' || pathname === '/.well-known/openapi.json')
+      && method === 'GET') {
+      if (!OPENAPI) return httpError(res, 404, 'not_found', 'openapi.json 未随服务部署');
+      return httpJson(res, 200, OPENAPI);
+    }
+
+    // 图片静态访问：文件名本身是 UUID，不可枚举；FILES_REQUIRE_TOKEN=false 时允许匿名读
     if (pathname.startsWith('/files/')) {
-      if (!authOk(req)) return httpError(res, 401, 'unauthorized', '缺少或错误的 token');
+      if (CFG.filesRequireToken && !authOk(req)) {
+        return httpError(res, 401, 'unauthorized', '缺少或错误的 token');
+      }
       return serveFile(req, res, pathname.slice('/files/'.length));
     }
 
     if (!authOk(req)) return httpError(res, 401, 'unauthorized', '缺少或错误的 token');
+
+    // ---- 生产者：上传原图（改图底图的入池口，替代对象存储）
+    // 裸二进制 body + Content-Type: image/*；不支持 multipart/form-data
+    if (pathname === '/uploads' && method === 'POST') {
+      let buf;
+      try {
+        buf = await readBinaryBody(req, CFG.uploadMaxBytes);
+      } catch (err) {
+        if (err.status === 413) {
+          res.setHeader('connection', 'close');
+          return httpError(res, 413, 'payload_too_large', err.message);
+        }
+        throw err;
+      }
+
+      const kind = detectImage(buf);
+      if (!kind) {
+        return httpError(res, 400, 'not_image',
+          '只接受 PNG / JPEG / WebP 的裸二进制，不支持 multipart/form-data');
+      }
+
+      const name = `up-${newId()}${kind.ext}`;
+      const absPath = path.join(CFG.dataDir, name);
+      await fsp.writeFile(absPath, buf);
+      logEvent('file.uploaded', { name, size_bytes: buf.length, content_type: kind.mime });
+      return httpJson(res, 201, {
+        name,
+        url: absoluteUrl(req, `/files/${encodeURIComponent(name)}`),
+        path: absPath,
+        size_bytes: buf.length,
+        content_type: kind.mime,
+        requires_token: CFG.filesRequireToken,
+      });
+    }
 
     // ---- 生产者：投递任务
     if (pathname === '/jobs' && method === 'POST') {
@@ -417,9 +625,8 @@ const server = http.createServer(async (req, res) => {
           queued: queue.length, limit: CFG.maxQueue,
         });
       }
-      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-      if (!prompt) return httpError(res, 400, 'bad_prompt', 'prompt 不能为空');
-      if (prompt.length > 4000) return httpError(res, 400, 'bad_prompt', 'prompt 超过 4000 字符');
+      const task = normalizeTask(body);
+      if (task.error) return httpError(res, 400, task.error[0], task.error[1]);
 
       // 幂等
       const key = typeof body.idempotency_key === 'string' ? body.idempotency_key.slice(0, 200) : null;
@@ -433,7 +640,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      const job = createJob({ ...body, prompt });
+      const job = createJob(task.task);
       if (key) idem.set(key, { jobId: job.id, expireAt: now() + CFG.idemTtlMs });
       return httpJson(res, 201, { job_id: job.id, status: job.status, deduped: false });
     }

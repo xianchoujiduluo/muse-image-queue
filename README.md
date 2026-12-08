@@ -133,7 +133,7 @@ Muse（AI 助手）的画图能力有三个硬约束：
 
 ## 5. API 契约
 
-所有接口（除 `/health`）都需要请求头：
+所有接口（除 `/health` 与 `/openapi.json`）都需要请求头：
 
 ```
 Authorization: Bearer $QUEUE_TOKEN
@@ -146,7 +146,6 @@ Content-Type: application/json
 {
   "prompt": "一只戴围巾的橘猫在窗台看雪",
   "negative_prompt": null,
-  "ref_image_url": null,
   "width": 1024,
   "height": 1536,
   "params": { "style": "anime" },
@@ -156,17 +155,54 @@ Content-Type: application/json
 }
 ```
 
+改图 · 首次（原图已由客户端直传对象存储）：
+
+```json
+{
+  "job_type": "edit",
+  "edit_prompt": "把上衣换成黑色，其他不变",
+  "source_image_url": "https://oss.internal/in/uuid.png?X-Amz-Signature=…",
+  "preserve": "保持人物面部、发型、构图与原始画风不变",
+  "params": { "output_format": "png" },
+  "idempotency_key": "client-20261208-0007"
+}
+```
+
+改图 · 链式（接上一张继续改）：
+
+```json
+{
+  "job_type": "edit",
+  "edit_prompt": "把裙子换成白色，其他不变",
+  "parent_job_id": "11111111-2222-3333-4444-555555555555",
+  "preserve": "保持人物面部、发型、构图与原始画风不变"
+}
+```
+
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `prompt` | ✅ | 非空，≤ 4000 字符 |
+| `job_type` | – | `generate` / `edit`，默认 `generate`，建后不可变 |
+| `prompt` | generate ✅ / edit – | generate 必填；edit 可空（填了只作整体风格补充，不替代 `edit_prompt`）。≤ 4000 字符 |
+| `edit_prompt` | edit ✅ | 只写「要改什么、改成什么」。generate 任务**不得**携带（`invalid_task`） |
+| `source_image_url` | edit 首次 ✅ | 原图在对象存储的地址。队列**不下载**、不校验可达性 |
+| `parent_job_id` | – | 链式改图时指向被改的父任务（UUID）。generate 任务**不得**携带（`invalid_task`） |
+| `preserve` | – | 要保留不变的元素，自然语言原样存，worker 必须原样纳入改图要求 |
+| `ref_image_url` | – | v1 历史别名，**新任务不应再写**，改用 `source_image_url` |
+| `negative_prompt` | – | 不希望出现的内容，generate / edit 均可用 |
 | `priority` | – | 数值**越小越优先**，默认 100 |
 | `max_attempts` | – | 默认 3（含首次） |
 | `idempotency_key` | – | 24 小时内同 key 只建一个任务 |
 
+**队列侧只校验字段形态**（类型枚举、必填、互斥、`parent_job_id` 为 UUID）。
+底图来源解析、父任务是否存在与是否 `done`、`source_image_url` 与父结果是否一致（`SOURCE_CONFLICT`）
+全部属于 **worker 领取后的权威校验**，队列不插手——否则就会长出「第二个业务组件」。
+
 返回 `201`：`{ "job_id": "...", "status": "queued", "deduped": false }`
 幂等命中返回 `200` + `deduped: true`。
 
-错误：`400 bad_prompt` / `413` body 过大 / `429 queue_full`（积压达 `MAX_QUEUE`）/ `503 paused`。
+错误：`400 bad_job_type`（job_type 非法）/ `400 bad_prompt` / `400 bad_edit_prompt` /
+`400 invalid_task`（互斥违规、`parent_job_id` 非 UUID）/ `413` body 过大 /
+`429 queue_full`（积压达 `MAX_QUEUE`）/ `503 paused`。
 
 ### `GET /jobs/:id?wait=30` — 查状态（长轮询）
 
@@ -176,7 +212,14 @@ Content-Type: application/json
 
 ```json
 {
-  "id": "…", "status": "done", "attempts": 1, "max_attempts": 3,
+  "job_id": "…", "id": "…", "job_type": "edit", "status": "done",
+  "prompt": null, "edit_prompt": "把上衣换成黑色",
+  "source_image_url": null, "ref_image_url": null,
+  "parent_job_id": "11111111-2222-3333-4444-555555555555",
+  "parent": { "job_id": "11111111-…", "status": "done", "result_url": "/files/<job_id>.png" },
+  "preserve": "保持人物面部、发型、构图与原始画风不变",
+  "negative_prompt": null, "width": null, "height": null, "params": {},
+  "attempts": 1, "max_attempts": 3, "priority": 100,
   "result_path": "/app/public/<job_id>.png",
   "result_url": "/files/<job_id>.png",
   "error_code": null, "error_message": null,
@@ -184,10 +227,18 @@ Content-Type: application/json
 }
 ```
 
+`job_id` 与 `id` 是同一个值（`job_id` 为新名，`id` 保留兼容）。
+`parent` 是**父任务摘要**：无 `parent_job_id` 时为 `null`；父任务存在但已被 GC、
+与父任务压根不存在，**都是 `null`**，worker 应统一按 `PARENT_NOT_FOUND` 处理。
+
 ### `GET /jobs/next?wait=30&worker_id=w1` — 领取任务（worker 专用）
 
 有活立即返回 `200 { job, lease_ms }` 并把任务置为 `processing`；没活挂起，超时返回 **`204 No Content`**。
 暂停中返回 `503 paused`。
+
+`job` 即**唤醒载荷**，形状与 `GET /jobs/:id` 完全一致（含 `job_type` / `edit_prompt` /
+`source_image_url` / `parent` / `preserve`）。脚本只需原样转交 worker，**不得先下载原图再转交**——
+worker 凭 `parent.result_url` 或 `source_image_url` 自行下载底图。
 
 ### `POST /jobs/:id/heartbeat` — 续租（长任务用）
 
@@ -218,9 +269,63 @@ Content-Type: application/json
 
 仅 `queued` 可取消 → `200 { status: "canceled" }`；其他状态 `409 not_cancelable`。
 
+### `POST /uploads` — 上传原图（改图底图入口）
+
+替代对象存储：把原图传给本服务，拿到一个 worker 能直接读的绝对地址，填进 `source_image_url` 即可。
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/uploads \
+  -H "Authorization: Bearer $QUEUE_TOKEN" \
+  -H 'content-type: image/png' \
+  --data-binary @origin.png
+```
+
+```json
+{
+  "name": "up-15e11bdc-...png",
+  "url": "http://127.0.0.1:8787/files/up-15e11bdc-...png",
+  "path": "/app/public/up-15e11bdc-...png",
+  "size_bytes": 204800,
+  "content_type": "image/png",
+  "requires_token": true
+}
+```
+
+| 要点 | 说明 |
+|---|---|
+| 请求体 | **裸二进制图片**，不支持 `multipart/form-data`（零依赖，不解析 form） |
+| 类型识别 | 按**魔数**判断，不信 `Content-Type`；只收 **PNG / JPEG / WebP**，其余 `400 not_image` |
+| 体积上限 | `UPLOAD_MAX_BYTES`（默认 20 MB），超出 `413 payload_too_large` |
+| 写入鉴权 | **永远需要 token**，即使 `FILES_REQUIRE_TOKEN=false` 也一样（该配置只影响读取） |
+| 落盘位置 | `DATA_DIR/up-<uuid>.<ext>`，与任务结果图同一目录，都经 `/files/` 取 |
+| 返回的 `url` | 绝对地址。前缀优先取 `PUBLIC_BASE_URL`，否则用请求头 Host（并尊重 `X-Forwarded-Proto`） |
+| `requires_token` | 告诉你当前 `FILES_REQUIRE_TOKEN` 是哪种模式，决定取图要不要带 `Authorization` |
+
+不做解码，所以不校验图片是否完整可用；也不做去重和清理（与结果图同策略，由外部处理）。
+
 ### `GET /files/:name` — 取图片
 
-文件名是 UUID，不可枚举；仍要求 token。支持 `png/jpg/webp/gif/avif`。
+任务结果图与上传的原图都从这里取，文件名是 UUID，不可枚举。支持 `png/jpg/webp/gif/avif`。
+
+**鉴权可配置**：默认需要 token；把 `FILES_REQUIRE_TOKEN` 设为 `false` 后，所有图片免 token 匿名可读——
+这是为了开改图时让 worker 能直接 `fetch` 底图。注意这个开关是**全局**的，结果图也会一起公开。
+
+### `GET /openapi.json`（免鉴权）— 接口规格
+
+返回本文档对应的 OpenAPI 3.0.3 规格（约 37 KB），供第三方 agent / 代码生成器直接接入。
+免鉴权，因为调用方在拿到 `QUEUE_TOKEN` 之前就需要先读到接口描述；内容不含任何密钥。
+
+```bash
+curl -s http://127.0.0.1:8787/openapi.json -o openapi.json
+# 用任意 OpenAPI 工具校验或生成客户端
+```
+
+同一份文档也通过 **`GET /.well-known/openapi.json`** 提供，两个路径响应内容完全相同，前者给人看，后者给自动发现工具用。
+
+规格里写明了：三方角色分工、鉴权方式、统一错误体、任务状态机、长轮询语义、
+改图字段与父子链、以及“重启丢任务 / 终态 10 分钟 GC / `result_url` 不是对象存储地址”这些限制。
+
+> 文件缺失时服务不会终止，只打一条 `[warn]`，此路由返回 `404 not_found`。
 
 ### `GET /health`（免鉴权）
 
@@ -243,11 +348,14 @@ Content-Type: application/json
 
 | code | HTTP | 处理建议 |
 |---|---|---|
-| `bad_prompt` / `bad_result` | 400 | 客户端改参数重投 |
+| `bad_prompt` / `bad_edit_prompt` / `bad_result` | 400 | 客户端改参数重投 |
+| `bad_job_type` / `invalid_task` | 400 | `job_type` 非法，或缺必填、互斥违规、`parent_job_id` 非 UUID |
+| `not_image` | 400 | 上传内容不是 PNG / JPEG / WebP（按魔数判断） |
 | `unauthorized` | 401 | 检查 token |
 | `not_found` | 404 | 任务不存在（可能因重启丢失） |
 | `stale_worker` / `not_owner` | 409 | worker 丢弃本次结果，不要重试回写 |
 | `not_cancelable` | 409 | 状态已不可取消 |
+| `payload_too_large` | 413 | 上传超过 `UPLOAD_MAX_BYTES`；JSON 接口超 64 KiB 时 code 仍为 `internal` |
 | `queue_full` | 429 | 客户端退避 |
 | `paused` | 503 | worker 等待，客户端提示「排队中」 |
 
@@ -263,6 +371,17 @@ node server.js
 node examples/worker.js    # 另开一个终端
 node examples/client.js "一只猫在打网球"
 ```
+
+### 改接口后必须跑的两件事
+
+```bash
+node test/smoke.mjs           # 行为基线：24 项断言
+node scripts/check-openapi.mjs # 契约漂移：openapi.json 与真实响应是否一致
+```
+
+`check-openapi.mjs` 自起一个临时服务，做三件事：
+验证文档里每个 path+method 都真实存在（不是 `no_route`）、真实任务响应的字段集与 `Job` schema 完全相等、
+文档声明的可写字段都真的被接受并原值回显。它抓的是「代码改了但文档没跟上」。
 
 ### Docker（推荐）
 
@@ -282,12 +401,15 @@ docker compose logs -f
 |---|---|---|
 | `QUEUE_TOKEN` | 无（必填） | 未设置直接拒绝启动 |
 | `PORT` / `HOST` | 8787 / 127.0.0.1 | 监听地址 |
-| `DATA_DIR` | `./public` | 图片目录 |
+| `DATA_DIR` | `./public` | 图片目录（任务结果图 + 上传的原图） |
 | `LOG_DIR` | `./logs` | 事件日志目录 |
 | `MAX_QUEUE` | 200 | 积压上限，超过拒绝新任务 |
 | `LEASE_MS` | 900000 | 租约时长（15 分钟） |
 | `MAX_WAIT_MS` | 60000 | 长轮询上限 |
 | `DEFAULT_ATTEMPTS` | 3 | 默认最大尝试次数 |
+| `FILES_REQUIRE_TOKEN` | `true` | `/files/` 读访问是否需 token；`false` 则图片全公开（上传仍需 token） |
+| `PUBLIC_BASE_URL` | 空 | 上传返回的绝对地址前缀；空则用请求 Host 拼 |
+| `UPLOAD_MAX_BYTES` | 20971520 | 上传体积上限（20 MB） |
 
 ---
 
@@ -305,11 +427,13 @@ docker compose logs -f
 ## 8. 已知限制
 
 1. **重启丢任务**：`queued` 与 `processing` 全部丢失，客户端查不到 id 会得到 `404`。这是有意的取舍（无持久化需求）。若需要韧性，见「后续升级路径」。
-2. **单实例**：内存队列无法跨进程共享，只能跑一个实例。
-3. **无用户体系**：一个共享 token，所有客户端权限相同。
-4. **无图片清理**：`public/` 会一直增长，需要外部 cron 或手动清。
-5. **`result_url` 无签名/时效**：目前只靠随机 UUID 文件名 + token 保护；对公网暴露前应改为预签名 URL。
-6. **暂停状态不持久**：重启后 `paused` 回到 `false`。
+2. **链式改图只有 10 分钟窗口**：终态任务 10 分钟后从内存 GC，父任务被删后子任务的 `parent` 内联成 `null`，worker 只能按 `PARENT_NOT_FOUND` 失败。要支撑长期改图链，需拉长父任务保留期或改回持久化。
+3. **单实例**：内存队列无法跨进程共享，只能跑一个实例。
+4. **无用户体系**：一个共享 token，所有客户端权限相同。
+5. **无图片清理**：`public/` 会一直增长，需要外部 cron 或手动清。上传的 `up-*` 原图同样不会自动清理，且没有任何 TTL 或引用计数（改图链靠 `parent_job_id` 而非文件，无法自动判定可删）。
+6. **`result_url` 是本服务地址，不是对象存储**：文件落在本地 `DATA_DIR`，靠 `/files/` 提供。worker 要把它当下一轮底图复用时，得知道本服务 base 地址，且 `FILES_REQUIRE_TOKEN=true` 时还要带 token。这是「不上 OSS」的必然代价。
+7. **`FILES_REQUIRE_TOKEN` 是全局的**：关掉后连任务结果图也一起公开，无法单独只放开某张原图。
+8. **暂停状态不持久**：重启后 `paused` 回到 `false`。
 
 ### 后续升级路径
 
@@ -328,6 +452,7 @@ docker compose logs -f
 ```
 muse-image-queue/
 ├── server.js              # 服务本体（路由 + 状态机 + 长轮询 + 租约回收）
+├── openapi.json           # OpenAPI 3.0.3 接口规格（GET /openapi.json 对外提供）
 ├── package.json
 ├── Dockerfile
 ├── docker-compose.yml
@@ -335,6 +460,8 @@ muse-image-queue/
 ├── examples/
 │   ├── worker.js          # worker 示例（占位生成，可直接跑通链路）
 │   └── client.js          # 客户端示例（提交 → 长轮询 → 下载）
+├── scripts/
+│   └── check-openapi.mjs  # 契约漂移检查（openapi.json vs 真实行为）
 ├── test/
 │   └── smoke.mjs          # 冒烟测试（自起服务，24 项断言）
 ├── public/                # 图片输出目录（git 忽略）
@@ -363,7 +490,7 @@ muse-image-queue/
 5. **测试补齐**：租约回收（用短 `LEASE_MS` 构造）、长轮询超时、并发领取、心跳续租
 6. **可选的 SQLite 分支**：把 `Map` 换成表，接口保持不变
 
-**改动前请先跑 `node test/smoke.mjs` 确认基线是绿的。**
+**改动前请先跑 `node test/smoke.mjs` 确认基线是绿的；改了接口再跑 `node scripts/check-openapi.mjs` 确认 `openapi.json` 没掉队。**
 
 ---
 

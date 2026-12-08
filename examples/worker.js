@@ -51,10 +51,10 @@ function chunk(type, data) {
   return Buffer.concat([len, body, crc]);
 }
 
-/** 生成一张 512x512 的纯色 PNG，颜色由 prompt 决定（仅用于跑通链路） */
-function makePng(prompt) {
+/** 生成一张 512x512 的纯色 PNG，颜色由文本决定（仅用于跑通链路） */
+function makePng(text) {
   const W = 512, H = 512;
-  const h = crypto.createHash('sha256').update(prompt).digest();
+  const h = crypto.createHash('sha256').update(text).digest();
   const [r, g, b] = [h[0], h[1], h[2]];
   const raw = Buffer.alloc((W * 3 + 1) * H);
   for (let y = 0; y < H; y++) {
@@ -82,10 +82,12 @@ function makePng(prompt) {
 
 async function generate(job) {
   // ==== TODO: 换成真实的 Muse 生成 ====
+  // edit 任务同样是占位：真实实现需先下载底图（parent.result_url 或 source_image_url，
+  // 按 README「底图来源解析」确定唯一来源），再连同 edit_prompt + preserve 一起交给改图能力。
   await new Promise((r) => setTimeout(r, MOCK_MS));
   const name = `${job.id}.png`;
   const abs = path.join(DATA_DIR, name);
-  const bytes = makePng(job.prompt);
+  const bytes = makePng(job.edit_prompt || job.prompt || job.id);
   await fsp.writeFile(abs, bytes);
   return { resultPath: abs, sizeBytes: bytes.length, contentType: 'image/png' };
 }
@@ -141,7 +143,11 @@ async function loop() {
     }
 
     const { job } = await res.json();
-    console.log(`[${WORKER_ID}] 领取 ${job.id} (attempts=${job.attempts}) prompt=${job.prompt.slice(0, 40)}`);
+    const label = job.job_type === 'edit' ? job.edit_prompt : job.prompt;
+    console.log(
+      `[${WORKER_ID}] 领取 ${job.id} (${job.job_type}, attempts=${job.attempts}) `
+      + `${String(label || '').slice(0, 40)}`,
+    );
 
     const stopHeartbeat = await heartbeat(job.id);
     try {

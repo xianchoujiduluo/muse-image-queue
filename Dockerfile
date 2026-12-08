@@ -7,6 +7,7 @@ WORKDIR /app
 
 COPY package.json ./
 COPY server.js ./
+COPY openapi.json ./
 COPY examples ./examples
 
 RUN mkdir -p /app/public /app/logs

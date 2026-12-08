@@ -11,7 +11,8 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "worker": "node examples/worker.js",
-    "smoke": "node test/smoke.mjs"
+    "smoke": "node test/smoke.mjs",
+    "openapi": "node scripts/check-openapi.mjs"
   },
   "license": "MIT",
   "private": true

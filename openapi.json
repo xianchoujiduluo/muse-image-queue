@@ -1,0 +1,1601 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "muse-image-queue",
+    "version": "0.1.0",
+    "summary": "Muse 出图的异步任务队列（单进程内存队列 + HTTP 长轮询）",
+    "description": "把「提交出图需求」与「真的去生成」解耦的轻量队列。零第三方依赖、单进程、状态全在内存。\n\n## 三方角色\n- **生产者**：有生图/改图需求的一方。`POST /jobs` 提交 → 长轮询 `GET /jobs/{jobId}?wait=N` 等结果 → 按 `result_url` 取图。\n- **中间 worker（本服务）**：只管调度、状态机、租约、限流、暂停。**不碰图片字节**。\n- **消费者驱动脚本**：长轮询 `GET /jobs/next?wait=N` 领任务 → 调 Muse 生成 → 自己把图落盘 → `POST /jobs/{jobId}/result` 回写。\n\n角色不是单向管道：消费者出完图会通过回写把消息送回来，中间 worker 唤醒生产者挂着的长轮询。\n\n## 鉴权\n除 `GET /health`、`GET /openapi.json`、`GET /.well-known/openapi.json` 外，**全部**要求请求头 `Authorization: Bearer <QUEUE_TOKEN>`（含 `/files/` 取图与 `POST /uploads` 上传）。\n唯一例外：服务端配置 `FILES_REQUIRE_TOKEN=false` 时，`GET /files/{name}` 免 token 匿名可读；上传仍必须带 token。\n\n## 统一错误体\n所有错误都是 `{\"error\":{\"code\":\"...\",\"message\":\"...\", ...额外字段}}`，详见 `Error` schema。\n客户端判断成败请看 HTTP 状态码 + `code`，**不要解析 `message` 文本**。\n\n## 任务状态机\n`queued`（含等待退避重试）→ `processing`（worker 已领取，持租约）→ `done` / `dead`；`queued` 可被取消为 `canceled`。\n只有 `queued` 能被领取；`processing` 租约超时（默认 15 分钟，可用 heartbeat 续租）会被回收，未耗尽次数则回 `queued`，否则 `dead`。\n\n## 长轮询语义（重要）\n两个长轮询接口都用**普通 HTTP 请求**实现，断线重连 = 重发同一个请求，不需要任何重连状态机。\n- `GET /jobs/{jobId}?wait=N`：**任务任意状态变化即提前返回**，不保证返回的是终态。客户端要自己循环到 `done`/`dead`/`canceled`。\n- `GET /jobs/next?wait=N`：无任务时挂起，超时返回 `204`。\n\n## 改图（job_type=edit）\n- 原图先经 `POST /uploads` 上传到本服务（替代对象存储），拿到 `url` 后填进 `source_image_url`；也可以指向任何 worker 可读的对象存储地址，本接口不是强制的。\n- `POST /uploads` 只收**裸二进制图片**（PNG / JPEG / WebP，按魔数识别，默认上限 20 MB）；`POST /jobs` 仍只收 JSON、上限 64 KiB，两者都不接受 base64。\n- 连续改图靠 `parent_job_id` 串成显式父子链，每轮都是独立任务、独立结果，**父任务永不被修改**。\n- 父任务摘要内联在响应的 `parent` 字段里，worker 无需回头查询。\n- 队列**只校验字段形态**；底图来源解析、父任务是否 `done`、`SOURCE_CONFLICT` 判定属于 worker 领取后的权威校验。\n\n## 已知限制\n1. 状态全在内存，**重启即丢**（`queued`/`processing` 全丢）。\n2. 终态任务 **10 分钟**后从内存回收，因此链式改图只有 10 分钟窗口，超时后 `parent` 变为 `null`。\n3. 单实例部署，一个共享 token，无用户体系、无计费。\n4. `result_url` 是本服务的 `/files/<uuid>` 相对地址，不是对象存储地址。",
+    "contact": {
+      "name": "muse-image-queue"
+    },
+    "license": {
+      "name": "MIT"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8787",
+      "description": "默认本地地址（由环境变量 HOST / PORT 决定）。生产环境通常只绑 127.0.0.1，通过 Tailscale / WireGuard / SSH 隧道访问。"
+    }
+  ],
+  "tags": [
+    {
+      "name": "运维",
+      "description": "健康检查、统计、暂停开关。探针与额度控制用。"
+    },
+    {
+      "name": "生产者",
+      "description": "提交任务、查状态、取消、取图。"
+    },
+    {
+      "name": "worker",
+      "description": "消费者驱动脚本使用：领取任务、续租、回写结果。"
+    },
+    {
+      "name": "元信息",
+      "description": "接口规格本身。"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "运维"
+        ],
+        "summary": "健康检查（免鉴权）",
+        "description": "给探针用，不需要 token。返回队列规模与暂停状态。",
+        "security": [],
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "服务存活。注意：只要进程在跑就返回 200，`ok` 恒为 true，不代表队列健康。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": [
+          "元信息"
+        ],
+        "summary": "本接口规格（免鉴权）",
+        "description": "返回这份 OpenAPI 文档本身，便于第三方 agent 在拿到 token 之前先自描述。内容不含任何密钥。\n\n同一份文档也通过 `/.well-known/openapi.json` 提供（给自动发现工具用），两者内容完全相同。",
+        "security": [],
+        "operationId": "getOpenApi",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.0.3 规格文档。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/.well-known/openapi.json": {
+      "get": {
+        "tags": [
+          "元信息"
+        ],
+        "summary": "本接口规格（免鉴权，自动发现用）",
+        "description": "与 `GET /openapi.json` 完全相同的响应，放在 `.well-known` 下方便 OpenAPI 工具自动发现。",
+        "security": [],
+        "operationId": "getOpenApiWellKnown",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.0.3 规格文档。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/files/{name}": {
+      "get": {
+        "tags": [
+          "生产者"
+        ],
+        "summary": "下载结果图",
+        "description": "按 `result_url` / `url` 里给出的文件名取图（任务结果图与上传的原图都在这里）。\n\n**鉴权取决于服务端 `FILES_REQUIRE_TOKEN`**：默认 `true`（需要 token）；设为 `false` 后所有图片免 token 匿名可读。`POST /uploads` 返回的 `requires_token` 会告诉你当前是哪种模式。\n\n文件名是 UUID，不可枚举。只支持 png / jpg / jpeg / webp / gif / avif 扩展名，其余按 application/octet-stream 返回。\n响应带 `Cache-Control: private, max-age=3600`。",
+        "operationId": "getFile",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FileName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "图片字节流。",
+            "headers": {
+              "content-length": {
+                "description": "字节数。",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "cache-control": {
+                "description": "固定为 `private, max-age=3600`。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/gif": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/avif": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/uploads": {
+      "post": {
+        "tags": [
+          "生产者"
+        ],
+        "summary": "上传原图（改图底图入口，替代对象存储）",
+        "description": "把原图上传到本服务，拿到一个可直接被 worker 读取的地址，填进 `source_image_url` 即可。\n**请求体必须是裸二进制图片**，用 `Content-Type` 声明类型；**不支持 `multipart/form-data`**（零依赖、不解析 form）。\n类型按**魔数**识别，不信 `Content-Type`：只接受 PNG / JPEG / WebP，其余一律 400 `not_image`。不做解码，因此不校验图片是否完整可用。\n体积上限由 `UPLOAD_MAX_BYTES` 决定（默认 20 MB），超出返回 413 `payload_too_large`。\n**写入永远需要 token**，即使 `FILES_REQUIRE_TOKEN=false` 也一样——该配置只影响读取。\n返回的 `url` 是绝对地址：优先用服务端 `PUBLIC_BASE_URL`，未配置时用请求头 `Host`（并尊重 `X-Forwarded-Proto`）拼出，即调用方自己能访问到的地址。",
+        "operationId": "uploadImage",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "image/png": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/jpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              },
+              "description": "也接受不声明类型的裸字节，图片类型仍按魔数判断。"
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "上传成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          }
+        }
+      }
+    },
+    "/jobs": {
+      "post": {
+        "tags": [
+          "生产者"
+        ],
+        "summary": "提交任务（生图 / 改图）",
+        "description": "提交即返回，不阻塞等生成。返回 `job_id` 后改用 `GET /jobs/{jobId}?wait=N` 长轮询取结果。\n\n**队列侧只校验字段形态**（类型枚举、必填、互斥、`parent_job_id` 为 UUID），不校验底图可达性、父任务状态、`source_image_url` 与父结果是否一致——那些会在 worker 领取后按权威校验失败并写入 `error_code`。\n\n**入队保护**：积压达到 `MAX_QUEUE`（默认 200）返回 `429 queue_full`；服务处于暂停态返回 `503 paused`。两者都不影响已有任务。\n\n**幂等**：带 `idempotency_key` 时，24 小时内同 key 只建一个任务，重复提交返回 `200` + `deduped:true` + 原 `job_id`。",
+        "operationId": "createJob",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "任务已入队。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateJobResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "幂等命中，返回已存在的任务（`deduped:true`）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateJobResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/QueueFull"
+          },
+          "503": {
+            "$ref": "#/components/responses/Paused"
+          }
+        }
+      }
+    },
+    "/jobs/next": {
+      "get": {
+        "tags": [
+          "worker"
+        ],
+        "summary": "领取任务（worker 专用，长轮询）",
+        "description": "**有活立即返回并把任务置为 `processing`；没活挂起，最多等 `wait` 秒后返回 `204 No Content`。**\n\n领取时会做三件事：置 `processing`、写 `worker_id`、`attempts += 1`、`lease_until = now + lease_ms`。\n\n注意：`204` 只表示**本次没拿到**，不代表队列真的空。并发多 worker 时可能出现任务被别的 worker 抢走而本请求返回 204，客户端继续轮询即可。\n\n返回的 `job` 就是**唤醒载荷**，形状与 `GET /jobs/{jobId}` 完全一致，脚本应原样转交，**不得先下载原图再转交**——worker 凭 `parent.result_url` 或 `source_image_url` 自行下载底图。",
+        "operationId": "claimJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WaitSecondsClaim"
+          },
+          {
+            "$ref": "#/components/parameters/WorkerIdQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "领取成功，任务已是 `processing`。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimResponse"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "本次无可领取任务（长轮询超时，或任务被并发 worker 抢走）。客户端继续轮询即可。"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Paused"
+          }
+        }
+      }
+    },
+    "/jobs/{jobId}": {
+      "get": {
+        "tags": [
+          "生产者"
+        ],
+        "summary": "查任务状态（长轮询）",
+        "description": "`wait` 为 0（默认）时立即返回当前快照；`wait > 0` 时挂起等待任务变化。\n\n**重要：这不是「等到终态」的接口。** 任何状态变化（例如可重试失败回队）都会立刻唤醒并返回当前快照，所以 `wait` 返回 `queued` 是正常现象。客户端应自己循环，直到 `status` 属于 `done` / `dead` / `canceled`。\n\n任务终态 10 分钟后从内存回收，之后本接口返回 `404 not_found`——这与「服务重启导致任务丢失」是同一个错误码，无法区分。",
+        "operationId": "getJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/JobId"
+          },
+          {
+            "$ref": "#/components/parameters/WaitSeconds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "任务当前快照（可能不是终态，见接口说明）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/JobNotFound"
+          }
+        }
+      }
+    },
+    "/jobs/{jobId}/heartbeat": {
+      "post": {
+        "tags": [
+          "worker"
+        ],
+        "summary": "续租（长任务用）",
+        "description": "把 `lease_until` 重置为 `now + lease_ms`，避免长任务被超时回收。默认租约 15 分钟，建议每 60 秒调一次。\n\n只有当前持有者能续租：任务必须是 `processing` 且 `worker_id` 一致，否则 `409 not_owner`。",
+        "operationId": "heartbeatJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/JobId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeartbeatRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "续租成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HeartbeatResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/JobNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/NotOwner"
+          }
+        }
+      }
+    },
+    "/jobs/{jobId}/result": {
+      "post": {
+        "tags": [
+          "worker"
+        ],
+        "summary": "回写结果（worker 专用）",
+        "description": "**围栏校验**：任务必须是 `processing` 且 `worker_id` 与请求体一致，否则 `409 stale_worker`。这是为了防止租约被回收后，旧 worker 覆盖新持有者的结果。收到 `409` 请**丢弃本次结果、不要重试回写**。\n\n成功时 `ok:true` 必须带 `result_path`（服务端可读的**本地文件路径**，不是 URL）。服务端只取 `basename` 生成 `/files/<文件名>`，目录部分丢弃。\n\n失败时按 `retryable` 分流：`true` 且 `attempts < max_attempts` → 回 `queued` 并按 30s / 120s / 300s 退避；否则进 `dead` 终态。",
+        "operationId": "writeResult",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/JobId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResultRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "回写已被接受。`status` 为处理后的新状态（`done` / `queued` / `dead`）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/JobNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/StaleWorker"
+          }
+        }
+      }
+    },
+    "/jobs/{jobId}/cancel": {
+      "post": {
+        "tags": [
+          "生产者"
+        ],
+        "summary": "取消任务",
+        "description": "**只有 `queued` 可取消**。`processing` 之后不可取消（worker 已经在烧生成额度，取消没有意义），返回 `409 not_cancelable`。\n取消后任务置 `canceled` 终态并从待领取队列移除，挂着的长轮询会被唤醒。无请求体。",
+        "operationId": "cancelJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/JobId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已取消。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/JobNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/NotCancelable"
+          }
+        }
+      }
+    },
+    "/stats": {
+      "get": {
+        "tags": [
+          "运维"
+        ],
+        "summary": "运维统计",
+        "description": "按状态计数的快照。建议对 `oldest_queued_age_s` 与 `done` 增速做告警：队头等待过久说明 worker 挂了；`done` 增速过快说明额度要烧完。",
+        "operationId": "getStats",
+        "responses": {
+          "200": {
+            "description": "统计快照。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/admin/pause": {
+      "post": {
+        "tags": [
+          "运维"
+        ],
+        "summary": "暂停 / 恢复队列",
+        "description": "额度耗尽或临近上限时整体停领。暂停期间：新提交返回 `503 paused`，worker 领取返回 `503 paused`，**队列里的任务原样保留**，恢复后继续消费。\n\n暂停状态不持久化，服务重启后回到 `false`。\n\n注意 `paused` 的判定是 `body.paused !== false`——传 `{}` 或不传 `paused` 都会**暂停**。要恢复必须显式传 `false`。",
+        "operationId": "setPaused",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PauseRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "设置成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "请求头 `Authorization: Bearer <QUEUE_TOKEN>`。token 由服务端环境变量 `QUEUE_TOKEN` 配置，未设置时服务拒绝启动。比较使用恒定时间算法，token 错误一律 401。"
+      }
+    },
+    "parameters": {
+      "JobId": {
+        "name": "jobId",
+        "in": "path",
+        "required": true,
+        "description": "任务 UUID（小写带连字符的 36 字符形式）。路由按此格式硬匹配，格式不符直接 404 no_route。",
+        "schema": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "example": "b4500759-54ec-4716-ac86-4ce144dfd353"
+      },
+      "FileName": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "结果图文件名（取自 `result_url` 的最后一段）。服务端会取 basename 后在 DATA_DIR 内查找。",
+        "schema": {
+          "type": "string"
+        },
+        "example": "b4500759-54ec-4716-ac86-4ce144dfd353.png"
+      },
+      "WaitSeconds": {
+        "name": "wait",
+        "in": "query",
+        "required": false,
+        "description": "长轮询等待秒数。默认 0（立即返回），上限由服务端 `MAX_WAIT_MS` 决定（默认 60 秒），超出会被静默截断。",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "maximum": 60
+        },
+        "example": 30
+      },
+      "WaitSecondsClaim": {
+        "name": "wait",
+        "in": "query",
+        "required": false,
+        "description": "长轮询等待秒数。**本接口默认 30 秒**（与查状态接口不同）；上限由服务端 `MAX_WAIT_MS` 决定（默认 60 秒），超出会被静默截断。",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 30,
+          "maximum": 60
+        },
+        "example": 30
+      },
+      "WorkerIdQuery": {
+        "name": "worker_id",
+        "in": "query",
+        "required": false,
+        "description": "worker 标识，写入任务的 `worker_id` 用于排查与围栏校验。会被截断到 80 字符；不传则为 `worker-unknown`。",
+        "schema": {
+          "type": "string",
+          "maxLength": 80,
+          "default": "worker-unknown"
+        },
+        "example": "w1"
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "参数或请求体不合法。常见 `code`：`bad_job_type`（job_type 非 generate/edit）、`bad_prompt`、`bad_edit_prompt`、`invalid_task`（互斥违规、`parent_job_id` 非 UUID）、`bad_result`（`ok:true` 却没给 `result_path`）、`not_image`（上传内容不是 PNG/JPEG/WebP）、`internal`（请求体非法 JSON，见说明）。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "invalid_task",
+                "message": "generate 任务不能带 parent_job_id"
+              }
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "缺少或错误的 token。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "unauthorized",
+                "message": "缺少或错误的 token"
+              }
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "资源不存在或路径不存在（`not_found` / `bad_path` / `no_route`）。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "not_found",
+                "message": "文件不存在"
+              }
+            }
+          }
+        }
+      },
+      "JobNotFound": {
+        "description": "任务不存在。可能是 id 打错、已终态 10 分钟被回收，或服务重启导致内存丢失——三者共用同一错误码，无法区分。客户端应重新提交而不是原地重试。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "not_found",
+                "message": "任务不存在或已因重启丢失"
+              }
+            }
+          }
+        }
+      },
+      "NotOwner": {
+        "description": "任务不属于该 worker（`not_owner`），或任务已不在 `processing`。额外字段 `status` 给出任务当前状态。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "not_owner",
+                "message": "任务不在你手上",
+                "status": "queued"
+              }
+            }
+          }
+        }
+      },
+      "StaleWorker": {
+        "description": "回写被围栏拦下（`stale_worker`）：任务已被回收或不属于该 worker。额外字段 `status` 与 `owner` 便于排查。**收到此码请丢弃本次结果，不要重试回写。**",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "stale_worker",
+                "message": "任务已被回收或不属于该 worker",
+                "status": "queued",
+                "owner": null
+              }
+            }
+          }
+        }
+      },
+      "NotCancelable": {
+        "description": "当前状态不可取消（`not_cancelable`），只有 `queued` 可取消。额外字段 `status` 给出当前状态。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "not_cancelable",
+                "message": "当前状态 processing 不可取消",
+                "status": "processing"
+              }
+            }
+          }
+        }
+      },
+      "TooLarge": {
+        "description": "请求体过大。\n\n- `POST /jobs` 等 JSON 接口上限 **64 KiB**：此时 `code` 为 `internal`、`message` 为 `body too large`（尚未细分，客户端请以 HTTP 413 为准）。\n\n- `POST /uploads` 上限由 `UPLOAD_MAX_BYTES` 决定（默认 20 MB）：此时 `code` 为 `payload_too_large`。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "internal",
+                "message": "body too large"
+              }
+            }
+          }
+        }
+      },
+      "QueueFull": {
+        "description": "积压已达 `MAX_QUEUE`（默认 200），拒绝新任务。额外字段 `queued` 与 `limit`。客户端应退避后重试。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "queue_full",
+                "message": "队列积压已满，请稍后重试",
+                "queued": 200,
+                "limit": 200
+              }
+            }
+          }
+        }
+      },
+      "Paused": {
+        "description": "队列处于暂停态（`paused`），通常在额度耗尽时启用。`POST /jobs` 与 `GET /jobs/next` 都会返回此码。额外字段 `paused_until` 可能为 null。客户端应等待而非丢弃任务。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": {
+                "code": "paused",
+                "message": "queue paused: quota_exhausted",
+                "paused_until": "2026-12-09T00:00:00Z"
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Health": {
+        "type": "object",
+        "description": "健康检查快照。",
+        "required": [
+          "ok",
+          "paused",
+          "queued",
+          "processing",
+          "uptime_s"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "恒为 true（进程活着就返回 200）。不代表队列健康，队列指标见 `queued` / `processing`。",
+            "example": true
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "是否处于暂停态。",
+            "example": false
+          },
+          "queued": {
+            "type": "integer",
+            "description": "当前待领取的积压条数（不含等待退避重试、但仍在等待队列里的任务也计入）。",
+            "example": 3
+          },
+          "processing": {
+            "type": "integer",
+            "description": "当前被 worker 领取、正在生成的任务数。",
+            "example": 1
+          },
+          "uptime_s": {
+            "type": "integer",
+            "description": "进程运行秒数。",
+            "example": 128
+          }
+        }
+      },
+      "ParentSummary": {
+        "type": "object",
+        "description": "父任务摘要，内联给 worker 用于链式改图取底图，避免 worker 再发一次请求。",
+        "required": [
+          "job_id",
+          "status",
+          "result_url"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "父任务 id。"
+          },
+          "status": {
+            "type": "string",
+            "description": "父任务**当前**状态。`status` 不是 `done` 时，worker 应判 `PARENT_NOT_DONE` 并让子任务失败（不要等待、不要猜）。",
+            "enum": [
+              "queued",
+              "processing",
+              "done",
+              "dead",
+              "canceled"
+            ]
+          },
+          "result_url": {
+            "type": "string",
+            "nullable": true,
+            "description": "父任务结果图地址；父任务未 `done` 时为 null。这是子任务的底图唯一来源（当 `parent_job_id` 非空时）。"
+          }
+        }
+      },
+      "Job": {
+        "type": "object",
+        "description": "任务的完整对外视图（`publicView`）。所有时间字段是 RFC3339 字符串。",
+        "required": [
+          "job_id",
+          "id",
+          "job_type",
+          "status",
+          "attempts",
+          "max_attempts",
+          "priority",
+          "created_at"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "任务主键。规范名称，**新代码请用这个**。"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "与 `job_id` 完全相同的值，仅为兼容旧客户端保留。",
+            "deprecated": true
+          },
+          "job_type": {
+            "type": "string",
+            "enum": [
+              "generate",
+              "edit"
+            ],
+            "description": "任务类型，创建后不可变。`generate` = 文生图；`edit` = 改图。"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "processing",
+              "done",
+              "dead",
+              "canceled"
+            ],
+            "description": "任务状态。`queued` 含等待退避重试；`processing` 表示被 worker 持有（带租约）；`done`/`dead`/`canceled` 是终态。判断成败只看这个字段。"
+          },
+          "prompt": {
+            "type": "string",
+            "nullable": true,
+            "description": "文生图提示词。`edit` 任务可为 null（若填了只作整体风格补充，不替代 `edit_prompt`）。"
+          },
+          "edit_prompt": {
+            "type": "string",
+            "nullable": true,
+            "description": "改图指令，只描述「要改什么、改成什么」。`generate` 任务恒为 null。"
+          },
+          "source_image_url": {
+            "type": "string",
+            "nullable": true,
+            "description": "改图原图地址。可以是 `POST /uploads` 返回的 `url`，也可以是任意 worker 可读的对象存储地址。首次改图必填；链式改图（有 `parent_job_id`）时应为空，底图来自 `parent.result_url`。"
+          },
+          "ref_image_url": {
+            "type": "string",
+            "nullable": true,
+            "description": "**已废弃**：v1 历史字段，仅作向后兼容读取。新任务请改用 `source_image_url`。若两者都填且不一致，worker 会判 `SOURCE_CONFLICT`。",
+            "deprecated": true
+          },
+          "parent_job_id": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true,
+            "description": "父任务 id。非空表示这是链式改图，被改的是父任务的结果图。父任务永不被子任务修改。"
+          },
+          "parent": {
+            "description": "父任务摘要（内联）。无 `parent_job_id` 时为 null；**父任务已被 10 分钟 GC 回收、或压根不存在时也是 null**，worker 应结合 `parent_job_id` 非空但本字段为 null 判定 `PARENT_NOT_FOUND`。",
+            "nullable": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ParentSummary"
+              }
+            ]
+          },
+          "preserve": {
+            "type": "string",
+            "nullable": true,
+            "description": "要保留不变的元素（自然语言）。worker 必须原样纳入改图要求。"
+          },
+          "negative_prompt": {
+            "type": "string",
+            "nullable": true,
+            "description": "不希望出现的内容，生图与改图均可用。"
+          },
+          "width": {
+            "type": "integer",
+            "nullable": true,
+            "description": "期望输出宽度（像素）。未指定为 null，此时应跟随 `params` 或原图。"
+          },
+          "height": {
+            "type": "integer",
+            "nullable": true,
+            "description": "期望输出高度（像素）。未指定为 null。"
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "扩展参数袋，原样透传给 worker，服务端不校验内容。约定键：`output_format`（png/jpg/webp）、`width`/`height`（整数像素，优先级高于 `params.size`）、`size`（如 `\"1024x1024\"`）。未知键会被忽略且不报错。",
+            "example": {
+              "output_format": "png"
+            }
+          },
+          "attempts": {
+            "type": "integer",
+            "description": "已被领取执行的次数，领取时 +1（含首次）。",
+            "example": 1
+          },
+          "max_attempts": {
+            "type": "integer",
+            "description": "最大尝试次数（含首次），达到后不再自动重试，直接进 `dead`。",
+            "example": 3
+          },
+          "priority": {
+            "type": "integer",
+            "description": "优先级，**数值越小越优先**，默认 100。",
+            "example": 100
+          },
+          "result_path": {
+            "type": "string",
+            "nullable": true,
+            "description": "结果图在服务端的本地文件路径，由 worker 回写。仅为排查用，第三方客户端请用 `result_url`。",
+            "example": "/app/public/b4500759-....png"
+          },
+          "result_url": {
+            "type": "string",
+            "nullable": true,
+            "description": "结果图访问地址（本服务的相对路径，如 `/files/<uuid>.png`）。`status=done` 时非空。取图需带 token。",
+            "example": "/files/b4500759-54ec-4716-ac86-4ce144dfd353.png"
+          },
+          "error_code": {
+            "type": "string",
+            "nullable": true,
+            "description": "失败分类码，`dead` 时给出。由 worker 回写，取值不受本服务约束（约定见 README 错误码表）。",
+            "example": "upstream_5xx"
+          },
+          "error_message": {
+            "type": "string",
+            "nullable": true,
+            "description": "给人看的失败说明，可能含上游原始报错摘要。**不要解析文本判断成败。**"
+          },
+          "worker_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "当前持有者标识；`queued`/终态时为 null。"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "创建时间。"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "最近一次被领取的时间。"
+          },
+          "finished_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "进入终态的时间。"
+          },
+          "next_retry_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "可重试失败后的最早再领取时间；在此之前任务不会被 worker 领到。"
+          }
+        },
+        "example": {
+          "job_id": "64f17cd7-c20a-4880-a16e-d1c6a345d369",
+          "id": "64f17cd7-c20a-4880-a16e-d1c6a345d369",
+          "job_type": "edit",
+          "status": "done",
+          "prompt": null,
+          "edit_prompt": "把裙子换成白色，其他不变",
+          "source_image_url": null,
+          "ref_image_url": null,
+          "parent_job_id": "b4500759-54ec-4716-ac86-4ce144dfd353",
+          "parent": {
+            "job_id": "b4500759-54ec-4716-ac86-4ce144dfd353",
+            "status": "done",
+            "result_url": "/files/b4500759-54ec-4716-ac86-4ce144dfd353.png"
+          },
+          "preserve": "保持人物面部、发型、构图与原始画风不变",
+          "negative_prompt": null,
+          "width": null,
+          "height": null,
+          "params": {
+            "output_format": "png"
+          },
+          "attempts": 1,
+          "max_attempts": 3,
+          "priority": 100,
+          "result_path": "/app/public/64f17cd7-c20a-4880-a16e-d1c6a345d369.png",
+          "result_url": "/files/64f17cd7-c20a-4880-a16e-d1c6a345d369.png",
+          "error_code": null,
+          "error_message": null,
+          "worker_id": null,
+          "created_at": "2026-12-08T07:58:26.302Z",
+          "started_at": "2026-12-08T07:58:26.363Z",
+          "finished_at": "2026-12-08T07:59:02.118Z",
+          "next_retry_at": null
+        }
+      },
+      "Error": {
+        "type": "object",
+        "description": "统一错误体。所有非 2xx 响应都是这个形状。",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "机器可读的错误码，客户端分支判断请用它。`internal` 表示未细分的服务端错误或请求体问题（如非法 JSON、body 过大）。",
+                "enum": [
+                  "bad_job_type",
+                  "bad_prompt",
+                  "bad_edit_prompt",
+                  "invalid_task",
+                  "bad_result",
+                  "bad_path",
+                  "unauthorized",
+                  "not_found",
+                  "no_route",
+                  "stale_worker",
+                  "not_owner",
+                  "not_cancelable",
+                  "queue_full",
+                  "paused",
+                  "not_image",
+                  "payload_too_large",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "给人看的说明。**不要解析文本做逻辑判断。**"
+              },
+              "queued": {
+                "type": "integer",
+                "description": "仅 `queue_full` 时出现：当前积压条数。"
+              },
+              "limit": {
+                "type": "integer",
+                "description": "仅 `queue_full` 时出现：`MAX_QUEUE` 上限。"
+              },
+              "paused_until": {
+                "type": "string",
+                "nullable": true,
+                "description": "仅 `paused` 时出现：预计恢复时间，可能为 null。"
+              },
+              "status": {
+                "type": "string",
+                "description": "仅 `not_owner` / `stale_worker` / `not_cancelable` 时出现：任务当前状态。"
+              },
+              "owner": {
+                "type": "string",
+                "nullable": true,
+                "description": "仅 `stale_worker` 时出现：当前实际持有者，可能为 null。"
+              }
+            }
+          }
+        },
+        "example": {
+          "error": {
+            "code": "bad_prompt",
+            "message": "generate 任务 prompt 不能为空"
+          }
+        }
+      },
+      "CreateJobRequest": {
+        "type": "object",
+        "description": "提交任务的请求体。字段形态由服务端校验；底图可达性、父任务状态由 worker 校验。",
+        "properties": {
+          "job_type": {
+            "type": "string",
+            "enum": [
+              "generate",
+              "edit"
+            ],
+            "default": "generate",
+            "description": "任务类型，缺省 `generate`。取值非法 → 400 `bad_job_type`。"
+          },
+          "prompt": {
+            "type": "string",
+            "maxLength": 4000,
+            "description": "文生图提示词。**`generate` 必填**（空 → 400 `bad_prompt`）；`edit` 可空，填了只作整体风格补充，不替代 `edit_prompt`。首尾空白会被去掉。"
+          },
+          "edit_prompt": {
+            "type": "string",
+            "maxLength": 4000,
+            "description": "改图指令。**`edit` 必填**（空 → 400 `bad_edit_prompt`）；`generate` **不得**携带（→ 400 `invalid_task`）。只写「要改什么、改成什么」。"
+          },
+          "source_image_url": {
+            "type": "string",
+            "format": "uri",
+            "description": "改图原图地址。**首次改图（无 parent_job_id）必填**。最省事的是先调 `POST /uploads` 拿 `url` 直接填进来；也可以填对象存储地址（HTTPS、worker 在任务存续期内可读，预签名 GET 有效期建议不少于 24 小时）。服务端**不下载、不校验可达性**。格式限 PNG / JPEG / WebP。"
+          },
+          "parent_job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "链式改图：指向被改的父任务。父任务必须已 `done` 且 `result_url` 非空（由 worker 校验）。有父任务时 `source_image_url` 应为空，底图唯一来源是父任务结果。`generate` **不得**携带（→ 400 `invalid_task`）。格式非 UUID → 400 `invalid_task`。"
+          },
+          "preserve": {
+            "type": "string",
+            "description": "要保留不变的元素，用自然语言写，例如「保持人物面部、发型、构图与原始画风不变，只改服装」。worker 必须原样纳入改图要求。"
+          },
+          "ref_image_url": {
+            "type": "string",
+            "description": "**已废弃**，v1 历史字段。新任务请改用 `source_image_url`；两者不一致时 worker 判 `SOURCE_CONFLICT`。",
+            "deprecated": true
+          },
+          "negative_prompt": {
+            "type": "string",
+            "description": "不希望出现的内容，生图与改图均可用。"
+          },
+          "width": {
+            "type": "integer",
+            "description": "期望输出宽度（像素）。**只接受数字**，传字符串/小数以外的类型会被静默置为 null。"
+          },
+          "height": {
+            "type": "integer",
+            "description": "期望输出高度（像素）。同上，非数字会被置为 null。"
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "扩展参数袋，原样透传给 worker。约定键：`output_format`（png/jpg/webp，改图缺省跟随原图）、`size`（`\"1024x1024\"`，与 width/height 二选一，同时出现以 width/height 为准）。非对象会被置为 `{}`。",
+            "example": {
+              "output_format": "png",
+              "size": "1024x1024"
+            }
+          },
+          "priority": {
+            "type": "integer",
+            "default": 100,
+            "description": "优先级，**数值越小越优先**。非有限数字时按 100 处理。"
+          },
+          "max_attempts": {
+            "type": "integer",
+            "default": 3,
+            "description": "最大尝试次数（含首次）。非有限数字时按服务端 `DEFAULT_ATTEMPTS`（默认 3）处理。"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "幂等键，建议必填。24 小时内同 key 只建一个任务，重复提交返回 `200` + `deduped:true` + 原 `job_id`。超出 200 字符会被截断。任务失败后要重新提交**请换新 key**，复用旧 key 只会拿回原失败任务。"
+          }
+        },
+        "example": {
+          "job_type": "edit",
+          "edit_prompt": "把上衣换成黑色，其他不变",
+          "source_image_url": "https://oss.internal/in/uuid.png?X-Amz-Signature=...",
+          "preserve": "保持人物面部、发型、构图与原始画风不变",
+          "params": {
+            "output_format": "png"
+          },
+          "idempotency_key": "client-20261208-0007"
+        }
+      },
+      "CreateJobResponse": {
+        "type": "object",
+        "description": "提交结果。拿到 `job_id` 后改用长轮询取结果。",
+        "required": [
+          "job_id",
+          "status",
+          "deduped"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "任务 id。"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued"
+            ],
+            "description": "新建任务恒为 `queued`。"
+          },
+          "deduped": {
+            "type": "boolean",
+            "description": "`true` 表示幂等命中、未新建任务（此时响应码为 200 而非 201）。"
+          }
+        },
+        "example": {
+          "job_id": "90801ce5-3e75-4237-b945-3916c63ff10a",
+          "status": "queued",
+          "deduped": false
+        }
+      },
+      "ClaimResponse": {
+        "type": "object",
+        "description": "worker 领取任务的响应。",
+        "required": [
+          "job",
+          "lease_ms"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/Job"
+          },
+          "lease_ms": {
+            "type": "integer",
+            "description": "租约时长（毫秒）。任务必须在租约到期前回写结果，否则会被回收给别的 worker。长任务请调 heartbeat 续租。",
+            "example": 900000
+          }
+        }
+      },
+      "HeartbeatRequest": {
+        "type": "object",
+        "required": [
+          "worker_id"
+        ],
+        "properties": {
+          "worker_id": {
+            "type": "string",
+            "description": "领取该任务时使用的 worker 标识，必须一致。"
+          }
+        },
+        "example": {
+          "worker_id": "w1"
+        }
+      },
+      "HeartbeatResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "lease_until"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "example": true
+          },
+          "lease_until": {
+            "type": "string",
+            "format": "date-time",
+            "description": "续租后的租约到期时间。"
+          }
+        }
+      },
+      "ResultRequest": {
+        "type": "object",
+        "description": "worker 回写结果。`ok` 必须显式传 `true` 才走成功分支，其它一切（缺省、false、字符串 \"true\"）都走失败分支。",
+        "required": [
+          "worker_id",
+          "ok"
+        ],
+        "properties": {
+          "worker_id": {
+            "type": "string",
+            "description": "必须与领取时一致，否则 409 `stale_worker`。"
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "是否成功。严格比较 `=== true`。"
+          },
+          "result_path": {
+            "type": "string",
+            "description": "**成功时必填**（缺失 → 400 `bad_result`）。服务端可读的本地文件路径；只取 `basename` 拼成 `/files/<文件名>`，目录部分丢弃。**绝不能填上游临时链接**，会被当成本地文件名从而 404。"
+          },
+          "content_type": {
+            "type": "string",
+            "description": "结果 MIME 类型，仅记录进日志，不参与路由。",
+            "example": "image/png"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "description": "结果字节数，仅记录进日志。",
+            "example": 123456
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "失败时：是否可重试。`true` 且 `attempts < max_attempts` → 回 `queued` 并按 30s/120s/300s 退避；否则进 `dead`。缺省视为不可重试。"
+          },
+          "error_code": {
+            "type": "string",
+            "description": "失败分类码，缺省 `unknown`。建议按 README 错误码表取值（`upstream_5xx`、`quota_exhausted`、`content_blocked`、`timeout` 等）。",
+            "example": "quota_exhausted"
+          },
+          "error_message": {
+            "type": "string",
+            "description": "失败说明，会原样存进任务。不得写入密钥或完整签名 URL。"
+          }
+        },
+        "example": {
+          "worker_id": "w1",
+          "ok": true,
+          "result_path": "/app/public/90801ce5-3e75-4237-b945-3916c63ff10a.png",
+          "content_type": "image/png",
+          "size_bytes": 123456
+        }
+      },
+      "ResultResponse": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "status"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "done",
+              "queued",
+              "dead"
+            ],
+            "description": "回写后的新状态：成功 `done`；可重试失败 `queued`（等待退避）；重试耗尽或不可重试 `dead`。"
+          }
+        },
+        "example": {
+          "job_id": "90801ce5-3e75-4237-b945-3916c63ff10a",
+          "status": "done"
+        }
+      },
+      "CancelResponse": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "status"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "canceled"
+            ]
+          }
+        },
+        "example": {
+          "job_id": "90801ce5-3e75-4237-b945-3916c63ff10a",
+          "status": "canceled"
+        }
+      },
+      "Stats": {
+        "type": "object",
+        "description": "按状态计数的快照。计数基于内存任务表，终态任务 10 分钟后被回收，因此 `done`/`dead` 不是历史累计。",
+        "properties": {
+          "queued": {
+            "type": "integer",
+            "description": "待领取条数（含等待退避重试的）。"
+          },
+          "processing": {
+            "type": "integer",
+            "description": "正在被 worker 执行的任务数。"
+          },
+          "done": {
+            "type": "integer",
+            "description": "当前仍在内存里的成功任务数。"
+          },
+          "dead": {
+            "type": "integer",
+            "description": "当前仍在内存里的失败终态任务数。"
+          },
+          "canceled": {
+            "type": "integer",
+            "description": "当前仍在内存里的取消任务数。"
+          },
+          "oldest_queued_age_s": {
+            "type": "integer",
+            "nullable": true,
+            "description": "队头等待秒数；队列为空时 null。**告警看这个**：数值持续过大说明 worker 挂了。"
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "是否处于暂停态。"
+          }
+        },
+        "example": {
+          "queued": 3,
+          "processing": 1,
+          "done": 12,
+          "dead": 0,
+          "canceled": 1,
+          "oldest_queued_age_s": 42,
+          "paused": false
+        }
+      },
+      "PauseRequest": {
+        "type": "object",
+        "description": "暂停/恢复开关。判定为 `body.paused !== false`，所以传 `{}` 或不传 `paused` 都会暂停。",
+        "properties": {
+          "paused": {
+            "type": "boolean",
+            "description": "`true` 暂停，**必须显式传 `false` 才恢复**。缺省视为暂停。"
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true,
+            "description": "暂停原因，会写进事件日志并作为 503 的 message，例如 `quota_exhausted`。"
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "预计恢复时间，仅透传给客户端提示，不会自动恢复停用。"
+          }
+        },
+        "example": {
+          "paused": true,
+          "reason": "quota_exhausted",
+          "until": "2026-12-09T00:00:00Z"
+        }
+      },
+      "PauseResponse": {
+        "type": "object",
+        "required": [
+          "paused"
+        ],
+        "properties": {
+          "paused": {
+            "type": "boolean",
+            "description": "设置后的暂停状态。"
+          }
+        },
+        "example": {
+          "paused": true
+        }
+      },
+      "UploadResponse": {
+        "type": "object",
+        "description": "上传结果。`url` 可直接作为 `source_image_url` 使用。",
+        "required": [
+          "name",
+          "url",
+          "size_bytes",
+          "content_type",
+          "requires_token"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "落盘文件名（`up-<uuid>.<ext>`），也是 `GET /files/{name}` 的路径参数。",
+            "example": "up-15e11bdc-e59f-49ea-855d-40aff9b8c39c.png"
+          },
+          "url": {
+            "type": "string",
+            "description": "可直接访问的**绝对**地址，填进 `source_image_url` 即可。前缀优先取 `PUBLIC_BASE_URL`，否则用请求 Host（尊重 `X-Forwarded-Proto`）。",
+            "example": "https://muse.example.com/files/up-15e11bdc-e59f-49ea-855d-40aff9b8c39c.png"
+          },
+          "path": {
+            "type": "string",
+            "description": "服务端本地绝对路径，排查用。",
+            "example": "/app/public/up-15e11bdc-e59f-49ea-855d-40aff9b8c39c.png"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "description": "落盘字节数，等于请求体长度。",
+            "example": 74
+          },
+          "content_type": {
+            "type": "string",
+            "description": "按魔数识别出的真实类型，可能与请求 `Content-Type` 不同。",
+            "enum": [
+              "image/png",
+              "image/jpeg",
+              "image/webp"
+            ]
+          },
+          "requires_token": {
+            "type": "boolean",
+            "description": "当前服务端的 `FILES_REQUIRE_TOKEN`。`true` 表示取这条 `url` 时需带 `Authorization` 头，`false` 表示匿名可读。"
+          }
+        },
+        "example": {
+          "name": "up-15e11bdc-e59f-49ea-855d-40aff9b8c39c.png",
+          "url": "http://127.0.0.1:8787/files/up-15e11bdc-e59f-49ea-855d-40aff9b8c39c.png",
+          "path": "/app/public/up-15e11bdc-e59f-49ea-855d-40aff9b8c39c.png",
+          "size_bytes": 74,
+          "content_type": "image/png",
+          "requires_token": true
+        }
+      }
+    }
+  }
+}
