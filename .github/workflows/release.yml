@@ -76,7 +76,7 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      # 汇总正文只算一次，各渠道共用
+      # 汇总正文只算一次（本 workflow 只有飞书一个渠道，但保留该结构便于以后加渠道）
       - name: Build result summary
         id: summary
         env:
@@ -113,15 +113,39 @@ jobs:
           print("SUMMARY_EOF")
           PY
 
-      - name: Notify by email
-        uses: dawidd6/action-send-mail@v6
-        with:
-          server_address: ${{ vars.SMTP_HOST }}
-          server_port: ${{ vars.SMTP_PORT }}
-          secure: true
-          username: ${{ secrets.SMTP_USERNAME }}
-          password: ${{ secrets.SMTP_PASSWORD }}
-          from: ${{ secrets.SMTP_FROM }}
-          to: ${{ secrets.NOTIFY_EMAIL_TO }}
-          subject: "[${{ github.repository }}] release ${{ github.ref_name }}"
-          body: ${{ steps.summary.outputs.text }}
+      - name: Notify by Feishu
+        env:
+          FEISHU_WEB_HOOK: ${{ secrets.FEISHU_WEB_HOOK }}
+          FEISHU_SIGN: ${{ secrets.FEISHU_SIGN }}
+          SUMMARY: ${{ steps.summary.outputs.text }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, sys, time, urllib.error, urllib.request
+
+          timestamp = str(int(time.time()))
+          string_to_sign = f"{timestamp}\n{os.environ['FEISHU_SIGN']}"
+          sign = base64.b64encode(
+              hmac.new(string_to_sign.encode(), b"", hashlib.sha256).digest()
+          ).decode()
+
+          request = urllib.request.Request(
+              os.environ["FEISHU_WEB_HOOK"],
+              data=json.dumps({
+                  "timestamp": timestamp,
+                  "sign": sign,
+                  "msg_type": "text",
+                  "content": {"text": os.environ["SUMMARY"]},
+              }).encode(),
+              headers={"Content-Type": "application/json"},
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  status, body = response.status, response.read().decode()
+          except urllib.error.HTTPError as error:
+              status, body = error.code, error.read().decode()
+
+          print(f"HTTP {status}: {body}")
+          code = json.loads(body).get("code")
+          if code != 0:
+              sys.exit(f"Feishu notify failed: code={code}, body={body}")
+          PY
