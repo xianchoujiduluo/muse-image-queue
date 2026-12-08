@@ -1,0 +1,84 @@
+# 部署用 compose：拉取 CI 发布的镜像，不在本机构建。
+#   本地开发/自建仍用原 docker-compose.yml（build: .）。
+#
+# 同时兼容 docker compose v2 与 podman-compose 1.0.x。为兼容后者刻意避开了两样东西：
+#   * env_file 的 path:/required: 长语法 —— podman-compose 1.0.6 会 TypeError（os.path.join 收到 dict）
+#   * ${VAR:?...} 必填插值    —— 1.0.x 支持不完整，可能把字面量原样当镜像名
+# 因此 .env 是**必须存在**的（下面用短语法整文件注入）。
+#
+# 一次性准备（宿主机）：
+#   1) 准备目录
+#        mkdir -p public logs
+#   2) 写 .env（与 docker-compose.yml 共用同一个文件）：
+#        QUEUE_TOKEN=<足够长的随机串>                  # 缺失时服务直接拒绝启动
+#        DOCKER_IMAGE=<账号>/muse-image-queue:0.0.1    # 固定版本号，不要用 latest
+#        DOCKER_USER=<见下方「运行用户」>
+#      可选项：FILES_REQUIRE_TOKEN / PUBLIC_BASE_URL / UPLOAD_MAX_BYTES / MAX_QUEUE 等
+#
+# 运行用户（DOCKER_USER）——docker 与 podman 语义不同，这是最容易踩的一点：
+#   * rootless podman：容器内 uid 0 映射到宿主机「你本人」。所以用默认值 0:0 即可，
+#     无需任何 chown，写出的文件在宿主机上就是你的。
+#     反过来如果填 1000:1000，在 rootless 下 1000 会被映射到某个 subuid，
+#     对宿主机上属于你的 ./public 没有写权限 → 上传 500、events.jsonl 静默写不进去。
+#   * docker / rootful podman：容器内 uid 0 就是真 root，写出的文件宿主机上归 root。
+#     这种场景请显式设置 DOCKER_USER=$(id -u):$(id -g)。
+#
+#   为什么不用镜像自带的 app 用户：镜像里 `adduser -S app` 实测是 uid=100 / gid=101
+#   （gid 100 被 Alpine 的 users 组占用，不是常见的 1000:1000）。bind mount 会覆盖
+#   镜像内的 chown，沿用它就必须 sudo chown -R 100:101 public logs，且此后宿主机的
+#   文件只能用 root 删改。
+#
+# 启动：
+#   docker compose -f docker-compose.deploy.yml up -d
+#   podman-compose -f docker-compose.deploy.yml up -d
+#   curl -s http://127.0.0.1:8787/health
+#   # 服务是否真的能写：看 events.jsonl 有没有增长
+#   wc -l logs/events.jsonl
+
+services:
+  muse-image-queue:
+    # 默认值故意是明显的占位串：忘了填 .env 会在拉取时报「找不到 CHANGE_ME 的镜像」，
+    # 比镜像名解析成空串好排查。
+    image: "${DOCKER_IMAGE:-CHANGE_ME/muse-image-queue:0.0.1}"
+    container_name: muse-image-queue
+    restart: unless-stopped
+
+    # rootless podman 用 0:0；docker / rootful podman 用 $(id -u):$(id -g)。见文件头说明。
+    user: "${DOCKER_USER:-0:0}"
+
+    # 短语法：podman-compose 1.0.x 只认字符串形式。.env 必须存在。
+    env_file:
+      - .env
+
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"          # 容器内必须监听 0.0.0.0，否则宿主机连不进来
+      DATA_DIR: /app/public     # 结果图与上传的原图
+      LOG_DIR: /app/logs        # events.jsonl
+
+    # 只绑本机：公网可达请走 Tailscale / WireGuard / SSH 隧道或反代，不要直接开 0.0.0.0
+    ports:
+      - "127.0.0.1:8787:8787"
+
+    volumes:
+      - ./public:/app/public
+      - ./logs:/app/logs
+
+    # 服务收到 SIGTERM 会优雅关闭，3 秒兜底强杀，10 秒足够
+    stop_grace_period: 10s
+
+    # /health 免鉴权，镜像内有 wget，直接探
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    # 长期运行别让容器 stdout 的 json 日志无限增长（业务日志在 ./logs/events.jsonl）。
+    # 本服务只在启动/关闭时打 3 行，正常跑一年也就几十 KB，这条只是保险。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
