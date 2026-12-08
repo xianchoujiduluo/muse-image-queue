@@ -1,0 +1,39 @@
+services:
+  muse-image-queue:
+    build: .
+    image: muse-image-queue:0.1.0
+    container_name: muse-image-queue
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"          # 容器内监听; 宿主机端口只绑 127.0.0.1
+      DATA_DIR: /app/public
+      LOG_DIR: /app/logs
+    ports:
+      - "127.0.0.1:8787:8787"  # 只给本机/隧道访问, 不要直接开公网
+    volumes:
+      - ./public:/app/public
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  # 可选: worker 与队列同机时一起跑
+  # muse-worker:
+  #   build: .
+  #   container_name: muse-image-worker
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - muse-image-queue
+  #   env_file: .env
+  #   environment:
+  #     BASE: http://muse-image-queue:8787
+  #     DATA_DIR: /app/public
+  #   command: ["node", "examples/worker.js"]
+  #   volumes:
+  #     - ./public:/app/public

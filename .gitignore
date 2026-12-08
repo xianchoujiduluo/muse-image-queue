@@ -1,0 +1,9 @@
+node_modules/
+.env
+logs/
+public/*
+!public/.gitkeep
+downloads/
+*.log
+events.jsonl
+.DS_Store
