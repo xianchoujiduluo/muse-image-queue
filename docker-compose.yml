@@ -5,7 +5,8 @@ services:
     container_name: muse-image-queue
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false    # 没建 .env 时 compose config 也能过；缺 QUEUE_TOKEN 服务会自己拒绝启动
     environment:
       PORT: "8787"
       HOST: "0.0.0.0"          # 容器内监听; 宿主机端口只绑 127.0.0.1
