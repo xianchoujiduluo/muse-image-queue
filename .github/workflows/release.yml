@@ -58,6 +58,13 @@ jobs:
       contents: write          # 只给这个 job，不要放宽到 workflow 级
     runs-on: ubuntu-latest
     steps:
+      # gh release create 需要工作区内有 .git：--generate-notes 要靠提交历史生成说明，
+      # 不 checkout 会直接报 "fatal: not a git repository"。
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # 需要完整历史，否则 --generate-notes 拿不到提交
+
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
